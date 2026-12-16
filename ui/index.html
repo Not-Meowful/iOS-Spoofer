@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>GPS Spoofer</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <style>
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body, html { margin: 0; padding: 0; height: 100%; background: #0d0d12; color: #f5f5f7; font-family: -apple-system, BlinkMacSystemFont, sans-serif; overflow: hidden; }
+    #map { height: 100vh; width: 100vw; z-index: 1; }
+
+    .top-bar {
+      position: fixed; top: env(safe-area-inset-top, 14px); left: 14px; right: 14px; z-index: 1000;
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      margin-top: 8px;
+    }
+    .pill {
+      background: rgba(20, 20, 28, 0.9); backdrop-filter: blur(12px);
+      border: 1px solid rgba(255,255,255,0.12); border-radius: 14px;
+      padding: 10px 14px; font-size: 13px; font-weight: 600;
+    }
+    .icon-btn {
+      background: rgba(20, 20, 28, 0.9); backdrop-filter: blur(12px);
+      border: 1px solid rgba(255,255,255,0.12); border-radius: 14px;
+      color: #fff; padding: 10px 14px; font-size: 14px; font-weight: 600;
+    }
+
+    .bottom-dock {
+      position: fixed; bottom: 0; left: 0; right: 0; z-index: 1000;
+      padding: 14px 16px calc(env(safe-area-inset-bottom, 16px) + 12px);
+      background: rgba(16, 16, 22, 0.94); backdrop-filter: blur(16px);
+      border-top: 1px solid rgba(255,255,255,0.1);
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .coords-row { display: flex; justify-content: space-between; font-family: monospace; font-size: 13px; color: #a1a1aa; }
+    .btn-row { display: flex; gap: 10px; }
+    button.primary {
+      flex: 2; background: #ff2e63; color: white; border: none; border-radius: 14px;
+      padding: 14px; font-size: 16px; font-weight: 700;
+    }
+    button.secondary {
+      flex: 1; background: #262633; color: #e4e4e7; border: none; border-radius: 14px;
+      padding: 14px; font-size: 14px; font-weight: 600;
+    }
+
+    /* Settings Modal */
+    .modal {
+      display: none; position: fixed; inset: 0; z-index: 2000;
+      background: rgba(0,0,0,0.75); backdrop-filter: blur(8px);
+      padding: 20px; align-items: center; justify-content: center;
+    }
+    .modal.open { display: flex; }
+    .card {
+      width: 100%; max-width: 400px; background: #181822;
+      border: 1px solid rgba(255,255,255,0.12); border-radius: 20px;
+      padding: 20px; display: flex; flex-direction: column; gap: 14px;
+    }
+    .card h2 { margin: 0; font-size: 18px; }
+    label { font-size: 13px; color: #a1a1aa; display: flex; flex-direction: column; gap: 6px; }
+    input[type="text"] {
+      background: #0f0f15; border: 1px solid #2e2e3e; color: #fff;
+      padding: 10px 12px; border-radius: 10px; font-size: 14px;
+    }
+    .row-between { display: flex; justify-content: space-between; align-items: center; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <div class="top-bar">
+    <div class="pill" id="statusPill">Idle • Tap map</div>
+    <button class="icon-btn" onclick="toggleSettings(true)">⚙️ Settings</button>
+  </div>
+
+  <div id="map"></div>
+
+  <div class="bottom-dock">
+    <div class="coords-row">
+      <span id="pinLabel">Pin: 50.087500, 14.421300</span>
+      <span id="pairBadge">Pairing: Checking...</span>
+    </div>
+    <div class="btn-row">
+      <button class="secondary" onclick="resetGps()">Reset GPS</button>
+      <button class="primary" onclick="teleport()">Teleport Here</button>
+    </div>
+  </div>
+
+  <div class="modal" id="settingsModal">
+    <div class="card">
+      <div class="row-between">
+        <h2>Settings</h2>
+        <button class="icon-btn" onclick="toggleSettings(false)">✕</button>
+      </div>
+
+      <button class="secondary" style="width:100%;" onclick="pickPairing()">📂 Import Pairing File (.plist)</button>
+
+      <label>
+        Jump to Coordinates (lat, lon)
+        <input type="text" id="manualCoords" placeholder="35.6762, 139.6503" onchange="jumpManual()" />
+      </label>
+
+      <label>
+        Loopback VPN IP (StosVPN / LocalDevVPN)
+        <input type="text" id="vpnHost" value="10.7.0.1" />
+      </label>
+
+      <div class="row-between">
+        <span>Realistic GPS Micro-Jitter</span>
+        <input type="checkbox" id="jitterToggle" checked style="width:20px;height:20px;accent-color:#ff2e63;" />
+      </div>
+
+      <p style="font-size:12px;color:#8e8ea0;margin:0;">
+        Make sure StosVPN or LocalDevVPN is connected before tapping Teleport.
+      </p>
+    </div>
+  </div>
+
+  <script>
+    let targetLat = 50.0875;
+    let targetLon = 14.4213;
+
+    const map = L.map('map', { zoomControl: false }).setView([targetLat, targetLon], 15);
+    L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', { maxZoom: 20 }).addTo(map);
+    const marker = L.marker([targetLat, targetLon], { draggable: true }).addTo(map);
+
+    function updatePin(lat, lon) {
+      targetLat = lat;
+      targetLon = lon;
+      marker.setLatLng([lat, lon]);
+      document.getElementById('pinLabel').innerText = `Pin: ${lat.toFixed(6)}, ${lon.toFixed(6)}`;
+    }
+
+    map.on('click', (e) => updatePin(e.latlng.lat, e.latlng.lng));
+    marker.on('dragend', () => {
+      const p = marker.getLatLng();
+      updatePin(p.lat, p.lng);
+    });
+
+    function jumpManual() {
+      const parts = document.getElementById('manualCoords').value.split(',').map(s => parseFloat(s.trim()));
+      if (parts.length === 2 && !isNaN(parts[0]) && !isNaN(parts[1])) {
+        updatePin(parts[0], parts[1]);
+        map.setView([parts[0], parts[1]], 16);
+      }
+    }
+
+    function toggleSettings(open) {
+      document.getElementById('settingsModal').classList.toggle('open', open);
+    }
+
+    function postNative(payload) {
+      if (window.webkit?.messageHandlers?.bridge) {
+        window.webkit.messageHandlers.bridge.postMessage(payload);
+      }
+    }
+
+    function pickPairing() { postNative({ action: 'pickPairing' }); }
+
+    function teleport() {
+      document.getElementById('statusPill').innerText = 'Connecting tunnel...';
+      postNative({
+        action: 'teleport',
+        lat: targetLat,
+        lon: targetLon,
+        jitter: document.getElementById('jitterToggle').checked,
+        host: document.getElementById('vpnHost').value.trim()
+      });
+    }
+
+    function resetGps() {
+      postNative({ action: 'clear' });
+    }
+
+    window.onPairingUpdate = (loaded) => {
+      const el = document.getElementById('pairBadge');
+      el.innerText = loaded ? 'Pairing: Loaded ✅' : 'Pairing: Missing ❌';
+      el.style.color = loaded ? '#4ade80' : '#f87171';
+    };
+
+    window.onTeleportResult = (msg) => {
+      const pill = document.getElementById('statusPill');
+      if (msg === 'OK') {
+        pill.innerText = `🟢 Spoofing (${targetLat.toFixed(4)}, ${targetLon.toFixed(4)})`;
+      } else if (msg === 'CLEARED') {
+        pill.innerText = 'Idle • Real GPS Restored';
+      } else {
+        pill.innerText = msg;
+      }
+    };
+
+    window.onload = () => postNative({ action: 'checkPairing' });
+  </script>
+</body>
+</html>
