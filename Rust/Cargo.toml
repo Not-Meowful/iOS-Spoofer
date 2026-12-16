@@ -1,0 +1,12 @@
+[package]
+name = "gps_spoofer_core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "gps_spoofer_core"
+crate-type = ["staticlib"]
+
+[dependencies]
+idevice = { version = "0.1", features = ["core_device_proxy", "rsd", "dvt", "location_simulation", "tunnel_tcp_stack"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
