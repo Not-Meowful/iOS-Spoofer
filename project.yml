@@ -1,0 +1,26 @@
+name: GPSSpoofer
+options:
+  bundleIdPrefix: com.local.gpsspoofer
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  GPSSpoofer:
+    type: application
+    platform: iOS
+    sources:
+      - path: ios/App
+      - path: ui/index.html
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.local.gpsspoofer
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: NO
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        SWIFT_OBJC_BRIDGING_HEADER: ios/App/Bridging-Header.h
+        LIBRARY_SEARCH_PATHS:
+          - $(inherited)
+          - $(PROJECT_DIR)/rust/target/aarch64-apple-ios/release
+        OTHER_LDFLAGS:
+          - $(inherited)
+          - -lgps_spoofer_core
+          - -lc++
+          - -lresolv
