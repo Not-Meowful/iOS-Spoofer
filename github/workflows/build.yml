@@ -1,0 +1,42 @@
+name: Build Unsigned IPA
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust iOS Target & XcodeGen
+        run: |
+          rustup target add aarch64-apple-ios
+          brew install xcodegen
+
+      - name: Build Rust Core
+        working-directory: rust
+        run: cargo build --release --target aarch64-apple-ios
+
+      - name: Generate Xcode Project & Build IPA
+        run: |
+          xcodegen generate
+          xcodebuild -project GPSSpoofer.xcodeproj \
+            -scheme GPSSpoofer \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath build/GPSSpoofer.xcarchive \
+            archive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+          mkdir -p Payload
+          cp -r build/GPSSpoofer.xcarchive/Products/Applications/GPSSpoofer.app Payload/
+          zip -r GPSSpoofer.ipa Payload
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GPSSpoofer-ipa
+          path: GPSSpoofer.ipa
