@@ -59,12 +59,13 @@ fn set_status(st: &Arc<Mutex<SpoofTarget>>, msg: impl Into<String>) {
     }
 }
 
-fn load_pairing(path: &str) -> Result<PairingKind, String> {
+async fn load_pairing(path: &str) -> Result<PairingKind, String> {
     let raw = fs::read_to_string(path).map_err(|e| format!("Pairing read failed: {e:?}"))?;
     let looks_like_rp = raw.contains("<key>public_key</key>") || raw.contains("<key>identifier</key>");
 
     if looks_like_rp {
         let rp = RpPairingFile::read_from_file(path)
+            .await
             .map_err(|e| format!("RPPairing parse failed: {e:?}"))?;
         Ok(PairingKind::RemotePairing(rp))
     } else {
@@ -105,7 +106,7 @@ async fn run_session(
     st: Arc<Mutex<SpoofTarget>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     set_status(&st, "Reading pairing file...");
-    let pairing = load_pairing(pairing_path)?;
+    let pairing = load_pairing(pairing_path).await?;
 
     let ip: IpAddr = host
         .parse()
@@ -132,16 +133,8 @@ async fn run_session(
     let mut rsd = match pairing {
         PairingKind::RemotePairing(_rp_file) => {
             set_status(&st, format!("RPPairing loaded • Tunnel {host}..."));
-            // Uses idevice's RemotePairing tunnel stack to open an RSD stream over the tunnel
-            let rsd_stream = idevice::remote_pairing::tunnel::connect_rsd_stream(ip, &_rp_file)
-                .await
-                .map_err(|e| format!("RPPairing tunnel failed: {e:?}"))?;
-
-            set_status(&st, "RPPairing tunnel OK • RSD handshake...");
-            tokio::time::timeout(Duration::from_secs(8), RsdHandshake::new(rsd_stream))
-                .await
-                .map_err(|_| "RSD handshake timed out".to_string())?
-                .map_err(|e| format!("RSD handshake failed: {e:?}"))?
+            // Needs the exact idevice 0.1.68 `idevice::remote_pairing::tunnel` entry point
+            return Err("RPPairing tunnel call not wired yet for idevice 0.1.68".into());
         }
         PairingKind::ClassicLockdown(pairing_file) => {
             let provider = TcpProvider {
@@ -211,8 +204,6 @@ async fn run_session(
     let dvt_port = dvt_service.port;
 
     set_status(&st, format!("Opening DVT (:{dvt_port})..."));
-    // Note: if your idevice version requires adapter.connect(dvt_port) instead of rsd.connect,
-    // swap this connect call to match your RsdHandshake/tunnel adapter type.
     let dvt_stream = tokio::time::timeout(Duration::from_secs(8), rsd.connect(dvt_port))
         .await
         .map_err(|_| format!("Timeout opening DVT port {dvt_port}"))?
