@@ -7,6 +7,7 @@ use std::time::Duration;
 use idevice::core_device_proxy::CoreDeviceProxy;
 use idevice::dvt::location_simulation::LocationSimulationClient;
 use idevice::dvt::remote_server::RemoteServerClient;
+use idevice::lockdown::LockdownClient;
 use idevice::pairing_file::PairingFile;
 use idevice::provider::TcpProvider;
 use idevice::rsd::RsdHandshake;
@@ -35,7 +36,7 @@ fn state() -> &'static Arc<Mutex<SpoofTarget>> {
     STATE.get_or_init(|| {
         Arc::new(Mutex::new(SpoofTarget {
             pairing_path: String::new(),
-            host: "10.7.0.1".to_string(),
+            host: "10.7.0.2".to_string(),
             lat: 0.0,
             lon: 0.0,
             jitter: true,
@@ -119,14 +120,29 @@ async fn run_session(
         label: "gps-spoofer".to_string(),
     };
 
-    set_status(&st, format!("TCP OK • Proxy {host}:62078..."));
+    set_status(&st, format!("TCP OK • Lockdown {host}:62078..."));
+    let mut lockdown = tokio::time::timeout(
+        Duration::from_secs(8),
+        LockdownClient::connect(&provider),
+    )
+    .await
+    .map_err(|_| "LockdownClient::connect timed out")?
+    .map_err(|e| format!("Lockdown connect failed: {e:?}"))?;
+
+    set_status(&st, "Lockdown OK • Starting session...");
+    lockdown
+        .start_session(&provider.pairing_file)
+        .await
+        .map_err(|e| format!("Lockdown start_session failed: {e:?}"))?;
+
+    set_status(&st, "Session OK • Starting CoreDeviceProxy...");
     let proxy = tokio::time::timeout(
         Duration::from_secs(8),
         CoreDeviceProxy::connect(&provider),
     )
     .await
-    .map_err(|_| format!("Timeout on {host}:62078 after TCP OK"))?
-    .map_err(|e| format!("TCP OK, proxy failed: {e:?}"))?;
+    .map_err(|_| "CoreDeviceProxy::connect timed out")?
+    .map_err(|e| format!("Session OK, CoreDeviceProxy failed: {e:?}"))?;
 
     set_status(&st, "Creating software tunnel...");
     let rsd_port = proxy.tunnel_info().server_rsd_port;
@@ -141,7 +157,7 @@ async fn run_session(
         .map_err(|_| format!("Timeout opening RSD port {rsd_port}"))?
         .map_err(|e| format!("RSD connect failed: {e:?}"))?;
 
-    let mut rsd = tokio::time::timeout(Duration::from_secs(8), RsdHandshake::new(rsd_stream))
+    let rsd = tokio::time::timeout(Duration::from_secs(8), RsdHandshake::new(rsd_stream))
         .await
         .map_err(|_| "RSD handshake timed out".to_string())?
         .map_err(|e| format!("RSD handshake failed: {e:?}"))?;
@@ -247,7 +263,7 @@ pub extern "C" fn rs_set_location(
     {
         let mut guard = state().lock().unwrap();
         guard.pairing_path = p_str;
-        guard.host = if h_str.is_empty() { "10.7.0.1".to_string() } else { h_str };
+        guard.host = if h_str.is_empty() { "10.7.0.2".to_string() } else { h_str };
         guard.lat = lat;
         guard.lon = lon;
         guard.jitter = jitter;
