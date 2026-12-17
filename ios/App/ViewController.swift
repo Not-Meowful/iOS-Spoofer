@@ -6,6 +6,7 @@ import Network
 class ViewController: UIViewController, WKScriptMessageHandler, UIDocumentPickerDelegate {
     private var webView: WKWebView!
     private var probeConnection: NWConnection?
+    private var probeFallback: DispatchWorkItem?
     private var localNetBrowser: NWBrowser?
     private var didTriggerLocalNetPrompt = false
     private var swiftStatus: String?
@@ -56,6 +57,26 @@ class ViewController: UIViewController, WKScriptMessageHandler, UIDocumentPicker
         localNetBrowser = browser
     }
 
+    private func cancelProbe() {
+        probeFallback?.cancel()
+        probeFallback = nil
+        probeConnection?.stateUpdateHandler = nil
+        probeConnection?.cancel()
+        probeConnection = nil
+    }
+
+    private func startRust(path: String, host: String, lat: Double, lon: Double, jitter: Bool) {
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.15) {
+            let resPtr = rs_set_location(path, host, lat, lon, jitter)
+            let res = resPtr != nil ? String(cString: resPtr!) : "ERR: Unknown error"
+            rs_free_string(resPtr)
+            DispatchQueue.main.async {
+                self.swiftStatus = nil
+                self.sendText("onTeleportResult", res)
+            }
+        }
+    }
+
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let body = message.body as? [String: Any],
               let action = body["action"] as? String else { return }
@@ -94,9 +115,7 @@ class ViewController: UIViewController, WKScriptMessageHandler, UIDocumentPicker
                 return
             }
 
-            probeConnection?.stateUpdateHandler = nil
-            probeConnection?.cancel()
-            probeConnection = nil
+            cancelProbe()
             swiftStatus = "NW probe \(host):62078..."
             sendText("onTeleportResult", swiftStatus!)
 
@@ -106,44 +125,37 @@ class ViewController: UIViewController, WKScriptMessageHandler, UIDocumentPicker
                 using: .tcp
             )
             probeConnection = conn
-            var didProceed = false
+
+            let fallback = DispatchWorkItem { [weak self] in
+                guard let self = self, self.probeConnection === conn else { return }
+                self.cancelProbe()
+                self.swiftStatus = "NW stalled • Trying Rust..."
+                self.sendText("onTeleportResult", self.swiftStatus!)
+                self.startRust(path: path, host: host, lat: lat, lon: lon, jitter: jitter)
+            }
+            probeFallback = fallback
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: fallback)
 
             conn.stateUpdateHandler = { [weak self] state in
                 guard let self = self, self.probeConnection === conn else { return }
                 switch state {
                 case .ready:
-                    guard !didProceed else { return }
-                    didProceed = true
-                    conn.stateUpdateHandler = nil
-                    conn.cancel()
-                    self.probeConnection = nil
+                    self.cancelProbe()
                     self.swiftStatus = "NW OK • Starting Rust..."
                     self.sendText("onTeleportResult", self.swiftStatus!)
-
-                    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.15) {
-                        let resPtr = rs_set_location(path, host, lat, lon, jitter)
-                        let res = resPtr != nil ? String(cString: resPtr!) : "ERR: Unknown error"
-                        rs_free_string(resPtr)
-                        DispatchQueue.main.async {
-                            self.swiftStatus = nil
-                            self.sendText("onTeleportResult", res)
-                        }
-                    }
+                    self.startRust(path: path, host: host, lat: lat, lon: lon, jitter: jitter)
 
                 case .waiting(let error):
-                    guard !didProceed else { return }
-                    let reason = conn.currentPath.map { " [\(String(describing: $0.unsatisfiedReason))]" } ?? ""
-                    self.swiftStatus = "ERR: NW waiting \(host):62078 — \(error)\(reason)"
+                    let ifaces = conn.currentPath?.availableInterfaces.map { $0.name }.joined(separator: ",") ?? "none"
+                    let reason = conn.currentPath.map { String(describing: $0.unsatisfiedReason) } ?? "unknown"
+                    self.swiftStatus = "ERR: NW waiting \(host):62078 — \(error) [\(reason)] if=[\(ifaces)]"
                     self.sendText("onTeleportResult", self.swiftStatus!)
 
                 case .failed(let error):
-                    guard !didProceed else { return }
-                    didProceed = true
-                    conn.stateUpdateHandler = nil
-                    conn.cancel()
-                    self.probeConnection = nil
-                    self.swiftStatus = "ERR: NW failed \(host):62078 — \(error)"
+                    self.cancelProbe()
+                    self.swiftStatus = "ERR: NW failed \(host):62078 — \(error) (trying Rust...)"
                     self.sendText("onTeleportResult", self.swiftStatus!)
+                    self.startRust(path: path, host: host, lat: lat, lon: lon, jitter: jitter)
 
                 case .cancelled:
                     break
@@ -155,9 +167,7 @@ class ViewController: UIViewController, WKScriptMessageHandler, UIDocumentPicker
             conn.start(queue: .main)
 
         case "clear":
-            probeConnection?.stateUpdateHandler = nil
-            probeConnection?.cancel()
-            probeConnection = nil
+            cancelProbe()
             swiftStatus = nil
             DispatchQueue.global(qos: .userInitiated).async {
                 rs_clear_location()
