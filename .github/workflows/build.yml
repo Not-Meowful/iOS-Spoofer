@@ -22,20 +22,14 @@ jobs:
         if: failure()
         run: |
           IDEV=$(find "$HOME/.cargo/registry/src" -maxdepth 2 -type d -name "idevice-*" | head -n 1)
-          echo "Found: $IDEV"
-          for f in \
-            "$IDEV/src/lib.rs" \
-            "$IDEV/src/pairing_file.rs" \
-            "$IDEV/src/provider.rs" \
-            "$IDEV/src/services/core_device_proxy.rs" \
-            "$IDEV/src/services/rsd.rs" \
-            "$IDEV/src/services/dvt/remote_server.rs" \
-            "$IDEV/src/services/dvt/location_simulation.rs"; do
-            if [ -f "$f" ]; then
-              echo "=== $f ==="
-              grep -nE "^[[:space:]]*pub (async )?(fn|struct|enum|trait|type) " "$f" || true
-            fi
-          done
+          echo "=== TcpProvider ==="
+          sed -n '/pub struct TcpProvider/,/^}/p' "$IDEV/src/provider.rs" || true
+          echo "=== TunnelInfo ==="
+          grep -rn -A 12 "pub struct TunnelInfo" "$IDEV/src" || true
+          echo "=== RsdService ==="
+          sed -n '/pub struct RsdService/,/^}/p' "$IDEV/src/services/rsd.rs" || true
+          echo "=== Adapter methods ==="
+          grep -rnE "pub (async )?fn " "$IDEV/src/tcp" 2>/dev/null || true
 
       - name: Generate Xcode Project & Build IPA
         run: |
