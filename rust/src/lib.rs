@@ -13,7 +13,7 @@ use idevice::pairing_file::PairingFile;
 use idevice::provider::TcpProvider;
 use idevice::remote_pairing::RpPairingFile;
 use idevice::rsd::RsdHandshake;
-use idevice::IdeviceService;
+use idevice::ReadWrite;
 use tokio::runtime::Runtime;
 
 struct SpoofTarget {
@@ -130,10 +130,9 @@ async fn run_session(
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let mut dvt_stream = match pairing {
+    let mut remote_server: RemoteServerClient<Box<dyn ReadWrite>> = match pairing {
         PairingKind::RemotePairing(_rp_file) => {
             set_status(&st, format!("RPPairing loaded • Tunnel {host}..."));
-            // Needs the exact idevice 0.1.68 `remote_pairing` / `RsdProvider` entry point
             return Err("RPPairing tunnel call not wired yet for idevice 0.1.68".into());
         }
         PairingKind::ClassicLockdown(pairing_file) => {
@@ -202,15 +201,17 @@ async fn run_session(
             let dvt_port = dvt_service.port;
 
             set_status(&st, format!("Opening DVT (:{dvt_port})..."));
-            tokio::time::timeout(Duration::from_secs(8), rsd.connect(&mut adapter))
-                .await
-                .map_err(|_| format!("Timeout opening DVT port {dvt_port}"))?
-                .map_err(|e| format!("DVT connect failed: {e:?}"))?
+            tokio::time::timeout(
+                Duration::from_secs(8),
+                rsd.connect::<RemoteServerClient<Box<dyn ReadWrite>>>(&mut adapter),
+            )
+            .await
+            .map_err(|_| format!("Timeout opening DVT port {dvt_port}"))?
+            .map_err(|e| format!("DVT connect failed: {e:?}"))?
         }
     };
 
     set_status(&st, "Starting LocationSimulation...");
-    let mut remote_server = RemoteServerClient::new(dvt_stream);
     let mut sim = tokio::time::timeout(
         Duration::from_secs(8),
         LocationSimulationClient::new(&mut remote_server),
