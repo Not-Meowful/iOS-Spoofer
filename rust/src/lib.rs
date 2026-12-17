@@ -78,7 +78,7 @@ async fn run_session(
 
 let provider = TcpProvider {
         addr: ip,
-        scope_id: 0,
+        scope_id: None,
         pairing_file,
         label: "gps-spoofer".to_string(),
     };
