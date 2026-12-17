@@ -1,9 +1,12 @@
 import UIKit
 import WebKit
 import UniformTypeIdentifiers
+import Network
 
 class ViewController: UIViewController, WKScriptMessageHandler, UIDocumentPickerDelegate {
     private var webView: WKWebView!
+    private var probeConnection: NWConnection?
+    private var swiftStatus: String?
 
     private var savedPairingURL: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -42,6 +45,10 @@ class ViewController: UIViewController, WKScriptMessageHandler, UIDocumentPicker
             present(picker, animated: true)
 
         case "getStatus":
+            if let override = swiftStatus {
+                sendText("onStatusUpdate", override)
+                return
+            }
             let ptr = rs_get_status()
             let status = ptr != nil ? String(cString: ptr!) : "Idle • Tap map"
             rs_free_string(ptr)
@@ -51,19 +58,81 @@ class ViewController: UIViewController, WKScriptMessageHandler, UIDocumentPicker
             guard let lat = body["lat"] as? Double,
                   let lon = body["lon"] as? Double else { return }
             let jitter = body["jitter"] as? Bool ?? true
-            let host = body["host"] as? String ?? "10.7.0.1"
+            let rawHost = (body["host"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let host = rawHost.isEmpty ? "10.7.0.1" : rawHost
             let path = FileManager.default.fileExists(atPath: savedPairingURL.path) ? savedPairingURL.path : ""
 
-            DispatchQueue.global(qos: .userInitiated).async {
-                let resPtr = rs_set_location(path, host, lat, lon, jitter)
-                let res = resPtr != nil ? String(cString: resPtr!) : "ERR: Unknown error"
-                rs_free_string(resPtr)
-                DispatchQueue.main.async {
-                    self.sendText("onTeleportResult", res)
-                }
+            guard !path.isEmpty else {
+                swiftStatus = "ERR: Import your pairing file in Settings first!"
+                sendText("onTeleportResult", swiftStatus!)
+                return
             }
 
+            probeConnection?.stateUpdateHandler = nil
+            probeConnection?.cancel()
+            probeConnection = nil
+            swiftStatus = "NW probe \(host):62078..."
+            sendText("onTeleportResult", swiftStatus!)
+
+            let conn = NWConnection(
+                host: NWEndpoint.Host(host),
+                port: NWEndpoint.Port(rawValue: 62078)!,
+                using: .tcp
+            )
+            probeConnection = conn
+            var didProceed = false
+
+            conn.stateUpdateHandler = { [weak self] state in
+                guard let self = self, self.probeConnection === conn else { return }
+                switch state {
+                case .ready:
+                    guard !didProceed else { return }
+                    didProceed = true
+                    conn.stateUpdateHandler = nil
+                    conn.cancel()
+                    self.probeConnection = nil
+                    self.swiftStatus = "NW OK • Starting Rust..."
+                    self.sendText("onTeleportResult", self.swiftStatus!)
+
+                    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.15) {
+                        let resPtr = rs_set_location(path, host, lat, lon, jitter)
+                        let res = resPtr != nil ? String(cString: resPtr!) : "ERR: Unknown error"
+                        rs_free_string(resPtr)
+                        DispatchQueue.main.async {
+                            self.swiftStatus = nil
+                            self.sendText("onTeleportResult", res)
+                        }
+                    }
+
+                case .waiting(let error):
+                    guard !didProceed else { return }
+                    let reason = conn.currentPath.map { " [\(String(describing: $0.unsatisfiedReason))]" } ?? ""
+                    self.swiftStatus = "ERR: NW waiting \(host):62078 — \(error)\(reason)"
+                    self.sendText("onTeleportResult", self.swiftStatus!)
+
+                case .failed(let error):
+                    guard !didProceed else { return }
+                    didProceed = true
+                    conn.stateUpdateHandler = nil
+                    conn.cancel()
+                    self.probeConnection = nil
+                    self.swiftStatus = "ERR: NW failed \(host):62078 — \(error)"
+                    self.sendText("onTeleportResult", self.swiftStatus!)
+
+                case .cancelled:
+                    break
+
+                default:
+                    break
+                }
+            }
+            conn.start(queue: .main)
+
         case "clear":
+            probeConnection?.stateUpdateHandler = nil
+            probeConnection?.cancel()
+            probeConnection = nil
+            swiftStatus = nil
             DispatchQueue.global(qos: .userInitiated).async {
                 rs_clear_location()
                 DispatchQueue.main.async {
@@ -85,7 +154,8 @@ class ViewController: UIViewController, WKScriptMessageHandler, UIDocumentPicker
             try FileManager.default.copyItem(at: picked, to: savedPairingURL)
             evalJS("window.onPairingUpdate(true)")
         } catch {
-            sendText("onTeleportResult", "ERR: Failed to save pairing file")
+            swiftStatus = "ERR: Failed to save pairing file"
+            sendText("onTeleportResult", swiftStatus!)
         }
     }
 
