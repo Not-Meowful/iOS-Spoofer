@@ -41,6 +41,12 @@ class ViewController: UIViewController, WKScriptMessageHandler, UIDocumentPicker
             picker.delegate = self
             present(picker, animated: true)
 
+        case "getStatus":
+            let ptr = rs_get_status()
+            let status = ptr != nil ? String(cString: ptr!) : "Idle • Tap map"
+            rs_free_string(ptr)
+            sendText("onStatusUpdate", status)
+
         case "teleport":
             guard let lat = body["lat"] as? Double,
                   let lon = body["lon"] as? Double else { return }
@@ -50,11 +56,10 @@ class ViewController: UIViewController, WKScriptMessageHandler, UIDocumentPicker
 
             DispatchQueue.global(qos: .userInitiated).async {
                 let resPtr = rs_set_location(path, host, lat, lon, jitter)
-                let res = resPtr != nil ? String(cString: resPtr!) : "Unknown error"
+                let res = resPtr != nil ? String(cString: resPtr!) : "ERR: Unknown error"
                 rs_free_string(resPtr)
                 DispatchQueue.main.async {
-                    let safe = res.replacingOccurrences(of: "'", with: "\\'")
-                    self.evalJS("window.onTeleportResult('\(safe)')")
+                    self.sendText("onTeleportResult", res)
                 }
             }
 
@@ -62,7 +67,7 @@ class ViewController: UIViewController, WKScriptMessageHandler, UIDocumentPicker
             DispatchQueue.global(qos: .userInitiated).async {
                 rs_clear_location()
                 DispatchQueue.main.async {
-                    self.evalJS("window.onTeleportResult('CLEARED')")
+                    self.sendText("onTeleportResult", "Clearing GPS...")
                 }
             }
 
@@ -80,8 +85,14 @@ class ViewController: UIViewController, WKScriptMessageHandler, UIDocumentPicker
             try FileManager.default.copyItem(at: picked, to: savedPairingURL)
             evalJS("window.onPairingUpdate(true)")
         } catch {
-            evalJS("window.onTeleportResult('ERR: Failed to save pairing file')")
+            sendText("onTeleportResult", "ERR: Failed to save pairing file")
         }
+    }
+
+    private func sendText(_ fnName: String, _ text: String) {
+        guard let data = try? JSONSerialization.data(withJSONObject: [text], options: []),
+              let json = String(data: data, encoding: .utf8) else { return }
+        evalJS("window.\(fnName)(\(json)[0])")
     }
 
     private func evalJS(_ js: String) {
