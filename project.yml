@@ -10,6 +10,13 @@ targets:
     sources:
       - path: ios/App
       - path: ui/index.html
+    info:
+      path: ios/Info.plist
+      properties:
+        NSLocalNetworkUsageDescription: "Used to connect to the local loopback VPN tunnel for GPS simulation."
+        NSBonjourServices:
+          - _gpsspoofer._tcp
+          - _remotepairing._tcp
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.local.gpsspoofer
@@ -17,7 +24,6 @@ targets:
         MARKETING_VERSION: "1.0"
         CURRENT_PROJECT_VERSION: "1"
         INFOPLIST_KEY_CFBundleDisplayName: GPSSpoofer
-        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Used to connect to the local loopback VPN tunnel for GPS simulation."
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: NO
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
