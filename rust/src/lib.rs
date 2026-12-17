@@ -20,6 +20,7 @@ struct SpoofTarget {
     lon: f64,
     jitter: bool,
     active: bool,
+    status: String,
 }
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
@@ -39,8 +40,15 @@ fn state() -> &'static Arc<Mutex<SpoofTarget>> {
             lon: 0.0,
             jitter: true,
             active: false,
+            status: "Idle • Tap map".to_string(),
         }))
     })
+}
+
+fn set_status(st: &Arc<Mutex<SpoofTarget>>, msg: impl Into<String>) {
+    if let Ok(mut guard) = st.lock() {
+        guard.status = msg.into();
+    }
 }
 
 fn ensure_worker() {
@@ -59,7 +67,7 @@ fn ensure_worker() {
                 }
 
                 if let Err(e) = run_session(&pairing_path, &host, st.clone()).await {
-                    eprintln!("[GPS Spoofer] Session error: {e}");
+                    set_status(&st, format!("ERR: {e}"));
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
             }
@@ -73,32 +81,78 @@ async fn run_session(
     host: &str,
     st: Arc<Mutex<SpoofTarget>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let pairing_file = PairingFile::read_from_file(pairing_path)?;
-    let ip: IpAddr = host.parse()?;
+    set_status(&st, "Reading pairing file...");
+    let pairing_file = PairingFile::read_from_file(pairing_path)
+        .map_err(|e| format!("Pairing read failed: {e}"))?;
 
-let provider = TcpProvider {
+    let ip: IpAddr = host
+        .parse()
+        .map_err(|e| format!("Invalid VPN IP '{host}': {e}"))?;
+
+    let provider = TcpProvider {
         addr: ip,
         scope_id: None,
         pairing_file,
         label: "gps-spoofer".to_string(),
     };
 
-    let proxy = CoreDeviceProxy::connect(&provider).await?;
-    let rsd_port = proxy.tunnel_info().server_rsd_port;
-    let mut adapter = proxy.create_software_tunnel()?.to_async_handle();
+    set_status(&st, format!("Connecting {host}:62078..."));
+    let proxy = tokio::time::timeout(
+        Duration::from_secs(8),
+        CoreDeviceProxy::connect(&provider),
+    )
+    .await
+    .map_err(|_| format!("Timeout on {host}:62078 (VPN/Local Network?)"))?
+    .map_err(|e| format!("CoreDeviceProxy failed: {e}"))?;
 
-    let rsd_stream = adapter.connect(rsd_port).await?;
-    let mut rsd = RsdHandshake::new(rsd_stream).await?;
+    set_status(&st, "Creating software tunnel...");
+    let rsd_port = proxy.tunnel_info().server_rsd_port;
+    let mut adapter = proxy
+        .create_software_tunnel()
+        .map_err(|e| format!("Software tunnel failed: {e}"))?
+        .to_async_handle();
+
+    set_status(&st, format!("RSD handshake (:{rsd_port})..."));
+    let rsd_stream = tokio::time::timeout(Duration::from_secs(8), adapter.connect(rsd_port))
+        .await
+        .map_err(|_| format!("Timeout opening RSD port {rsd_port}"))?
+        .map_err(|e| format!("RSD connect failed: {e}"))?;
+
+    let mut rsd = tokio::time::timeout(Duration::from_secs(8), RsdHandshake::new(rsd_stream))
+        .await
+        .map_err(|_| "RSD handshake timed out".to_string())?
+        .map_err(|e| format!("RSD handshake failed: {e}"))?;
 
     let dvt_service = rsd
         .services
         .get("com.apple.instruments.dtservicehub")
         .or_else(|| rsd.services.get("com.apple.instruments.remoteserver.DVTSecureSocketProxy"))
-        .ok_or("DVT service not found in RSD")?;
-    let dvt_stream = adapter.connect(dvt_service.port).await?;
+        .ok_or_else(|| {
+            let mut keys: Vec<&str> = rsd.services.keys().map(|s| s.as_str()).collect();
+            keys.sort();
+            format!(
+                "DVT missing (DDI not mounted?). {} services: {}",
+                keys.len(),
+                keys.into_iter().take(5).collect::<Vec<_>>().join(", ")
+            )
+        })?;
+    let dvt_port = dvt_service.port;
 
+    set_status(&st, format!("Opening DVT (:{dvt_port})..."));
+    let dvt_stream = tokio::time::timeout(Duration::from_secs(8), adapter.connect(dvt_port))
+        .await
+        .map_err(|_| format!("Timeout opening DVT port {dvt_port}"))?
+        .map_err(|e| format!("DVT connect failed: {e}"))?;
+
+    set_status(&st, "Starting LocationSimulation...");
     let mut remote_server = RemoteServerClient::new(dvt_stream);
-    let mut sim = LocationSimulationClient::new(&mut remote_server).await?;
+    let mut sim = tokio::time::timeout(
+        Duration::from_secs(8),
+        LocationSimulationClient::new(&mut remote_server),
+    )
+    .await
+    .map_err(|_| "LocationSimulation init timed out".to_string())?
+    .map_err(|e| format!("LocationSimulation init failed: {e}"))?;
 
     let mut tick: u64 = 0;
     loop {
@@ -116,10 +170,12 @@ let provider = TcpProvider {
 
         if !active || req_path != pairing_path || req_host != host {
             let _ = sim.clear().await;
+            if !active {
+                set_status(&st, "Idle • Real GPS Restored");
+            }
             break;
         }
 
-        // Deterministic lightweight pseudo-jitter (~0.6m) so GPS isn't dead-static
         let (j_lat, j_lon) = if jitter {
             let a = ((tick.wrapping_mul(1103515245).wrapping_add(12345)) % 1000) as f64 / 1000.0 - 0.5;
             let b = ((tick.wrapping_mul(214013).wrapping_add(2531011)) % 1000) as f64 / 1000.0 - 0.5;
@@ -129,7 +185,11 @@ let provider = TcpProvider {
         };
         tick = tick.wrapping_add(1);
 
-        sim.set(lat + j_lat, lon + j_lon).await?;
+        sim.set(lat + j_lat, lon + j_lon)
+            .await
+            .map_err(|e| format!("sim.set failed: {e}"))?;
+
+        set_status(&st, format!("LIVE: {:.5}, {:.5} (#{tick})", lat, lon));
         tokio::time::sleep(Duration::from_millis(900)).await;
     }
 
@@ -169,9 +229,10 @@ pub extern "C" fn rs_set_location(
         guard.lon = lon;
         guard.jitter = jitter;
         guard.active = true;
+        guard.status = "Starting tunnel...".to_string();
     }
 
-    CString::new("OK").unwrap().into_raw()
+    CString::new("Starting tunnel...").unwrap().into_raw()
 }
 
 #[no_mangle]
@@ -179,7 +240,19 @@ pub extern "C" fn rs_clear_location() {
     if let Some(st) = STATE.get() {
         let mut guard = st.lock().unwrap();
         guard.active = false;
+        guard.status = "Clearing GPS...".to_string();
     }
+}
+
+#[no_mangle]
+pub extern "C" fn rs_get_status() -> *mut c_char {
+    let msg = STATE
+        .get()
+        .and_then(|st| st.lock().ok().map(|g| g.status.clone()))
+        .unwrap_or_else(|| "Idle • Tap map".to_string());
+    CString::new(msg)
+        .unwrap_or_else(|_| CString::new("ERR: invalid status string").unwrap())
+        .into_raw()
 }
 
 #[no_mangle]
