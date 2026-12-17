@@ -6,6 +6,8 @@ import Network
 class ViewController: UIViewController, WKScriptMessageHandler, UIDocumentPickerDelegate {
     private var webView: WKWebView!
     private var probeConnection: NWConnection?
+    private var localNetBrowser: NWBrowser?
+    private var didTriggerLocalNetPrompt = false
     private var swiftStatus: String?
 
     private var savedPairingURL: URL {
@@ -28,6 +30,30 @@ class ViewController: UIViewController, WKScriptMessageHandler, UIDocumentPicker
         if let htmlURL = Bundle.main.url(forResource: "index", withExtension: "html") {
             webView.loadFileURL(htmlURL, allowingReadAccessTo: htmlURL.deletingLastPathComponent())
         }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        triggerLocalNetworkPrompt()
+    }
+
+    private func triggerLocalNetworkPrompt() {
+        guard !didTriggerLocalNetPrompt else { return }
+        didTriggerLocalNetPrompt = true
+
+        let params = NWParameters()
+        params.includePeerToPeer = true
+        let browser = NWBrowser(for: .bonjour(type: "_gpsspoofer._tcp", domain: nil), using: params)
+        browser.stateUpdateHandler = { [weak self] state in
+            if case .ready = state {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                    self?.localNetBrowser?.cancel()
+                    self?.localNetBrowser = nil
+                }
+            }
+        }
+        browser.start(queue: .main)
+        localNetBrowser = browser
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
