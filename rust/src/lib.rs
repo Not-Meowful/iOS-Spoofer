@@ -130,10 +130,10 @@ async fn run_session(
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let mut rsd = match pairing {
+    let mut dvt_stream = match pairing {
         PairingKind::RemotePairing(_rp_file) => {
             set_status(&st, format!("RPPairing loaded • Tunnel {host}..."));
-            // Needs the exact idevice 0.1.68 `idevice::remote_pairing::tunnel` entry point
+            // Needs the exact idevice 0.1.68 `remote_pairing` / `RsdProvider` entry point
             return Err("RPPairing tunnel call not wired yet for idevice 0.1.68".into());
         }
         PairingKind::ClassicLockdown(pairing_file) => {
@@ -181,33 +181,33 @@ async fn run_session(
                 .map_err(|_| format!("Timeout opening RSD port {rsd_port}"))?
                 .map_err(|e| format!("RSD connect failed: {e:?}"))?;
 
-            tokio::time::timeout(Duration::from_secs(8), RsdHandshake::new(rsd_stream))
+            let mut rsd = tokio::time::timeout(Duration::from_secs(8), RsdHandshake::new(rsd_stream))
                 .await
                 .map_err(|_| "RSD handshake timed out".to_string())?
-                .map_err(|e| format!("RSD handshake failed: {e:?}"))?
+                .map_err(|e| format!("RSD handshake failed: {e:?}"))?;
+
+            let dvt_service = rsd
+                .services
+                .get("com.apple.instruments.dtservicehub")
+                .or_else(|| rsd.services.get("com.apple.instruments.remoteserver.DVTSecureSocketProxy"))
+                .ok_or_else(|| {
+                    let mut keys: Vec<&str> = rsd.services.keys().map(|s| s.as_str()).collect();
+                    keys.sort();
+                    format!(
+                        "DVT missing (DDI not mounted?). {} services: {}",
+                        keys.len(),
+                        keys.into_iter().take(5).collect::<Vec<_>>().join(", ")
+                    )
+                })?;
+            let dvt_port = dvt_service.port;
+
+            set_status(&st, format!("Opening DVT (:{dvt_port})..."));
+            tokio::time::timeout(Duration::from_secs(8), rsd.connect(&mut adapter))
+                .await
+                .map_err(|_| format!("Timeout opening DVT port {dvt_port}"))?
+                .map_err(|e| format!("DVT connect failed: {e:?}"))?
         }
     };
-
-    let dvt_service = rsd
-        .services
-        .get("com.apple.instruments.dtservicehub")
-        .or_else(|| rsd.services.get("com.apple.instruments.remoteserver.DVTSecureSocketProxy"))
-        .ok_or_else(|| {
-            let mut keys: Vec<&str> = rsd.services.keys().map(|s| s.as_str()).collect();
-            keys.sort();
-            format!(
-                "DVT missing (DDI not mounted?). {} services: {}",
-                keys.len(),
-                keys.into_iter().take(5).collect::<Vec<_>>().join(", ")
-            )
-        })?;
-    let dvt_port = dvt_service.port;
-
-    set_status(&st, format!("Opening DVT (:{dvt_port})..."));
-    let dvt_stream = tokio::time::timeout(Duration::from_secs(8), rsd.connect(dvt_port))
-        .await
-        .map_err(|_| format!("Timeout opening DVT port {dvt_port}"))?
-        .map_err(|e| format!("DVT connect failed: {e:?}"))?;
 
     set_status(&st, "Starting LocationSimulation...");
     let mut remote_server = RemoteServerClient::new(dvt_stream);
