@@ -76,14 +76,15 @@ async fn run_session(
     let pairing_file = PairingFile::read_from_file(pairing_path)?;
     let ip: IpAddr = host.parse()?;
 
-    let provider = TcpProvider {
+let provider = TcpProvider {
         addr: ip,
+        scope_id: 0,
         pairing_file,
         label: "gps-spoofer".to_string(),
     };
 
     let proxy = CoreDeviceProxy::connect(&provider).await?;
-    let rsd_port = proxy.handshake.server_rsd_port;
+    let rsd_port = proxy.tunnel_info().server_rsd_port;
     let mut adapter = proxy.create_software_tunnel()?.to_async_handle();
 
     let rsd_stream = adapter.connect(rsd_port).await?;
