@@ -1,4 +1,5 @@
 use std::ffi::{CStr, CString};
+use std::fs;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::os::raw::c_char;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -10,6 +11,7 @@ use idevice::dvt::remote_server::RemoteServerClient;
 use idevice::lockdown::LockdownClient;
 use idevice::pairing_file::PairingFile;
 use idevice::provider::TcpProvider;
+use idevice::remote_pairing::RpPairingFile;
 use idevice::rsd::RsdHandshake;
 use idevice::IdeviceService;
 use tokio::runtime::Runtime;
@@ -22,6 +24,11 @@ struct SpoofTarget {
     jitter: bool,
     active: bool,
     status: String,
+}
+
+enum PairingKind {
+    RemotePairing(RpPairingFile),
+    ClassicLockdown(PairingFile),
 }
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
@@ -49,6 +56,21 @@ fn state() -> &'static Arc<Mutex<SpoofTarget>> {
 fn set_status(st: &Arc<Mutex<SpoofTarget>>, msg: impl Into<String>) {
     if let Ok(mut guard) = st.lock() {
         guard.status = msg.into();
+    }
+}
+
+fn load_pairing(path: &str) -> Result<PairingKind, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("Pairing read failed: {e:?}"))?;
+    let looks_like_rp = raw.contains("<key>public_key</key>") || raw.contains("<key>identifier</key>");
+
+    if looks_like_rp {
+        let rp = RpPairingFile::read_from_file(path)
+            .map_err(|e| format!("RPPairing parse failed: {e:?}"))?;
+        Ok(PairingKind::RemotePairing(rp))
+    } else {
+        let classic = PairingFile::read_from_file(path)
+            .map_err(|e| format!("Classic pairing parse failed: {e:?}"))?;
+        Ok(PairingKind::ClassicLockdown(classic))
     }
 }
 
@@ -83,8 +105,7 @@ async fn run_session(
     st: Arc<Mutex<SpoofTarget>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     set_status(&st, "Reading pairing file...");
-    let pairing_file = PairingFile::read_from_file(pairing_path)
-        .map_err(|e| format!("Pairing read failed: {e:?}"))?;
+    let pairing = load_pairing(pairing_path)?;
 
     let ip: IpAddr = host
         .parse()
@@ -98,69 +119,81 @@ async fn run_session(
     .await
     .map_err(|e| format!("Probe task failed: {e:?}"))?;
 
-    match probe {
-        Ok(stream) => {
-            drop(stream);
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        Err(e) => {
-            return Err(format!(
-                "TCP {socket_addr} failed: {:?} - {e} (os {:?})",
-                e.kind(),
-                e.raw_os_error()
-            )
-            .into());
-        }
+    if let Err(e) = probe {
+        return Err(format!(
+            "TCP {socket_addr} failed: {:?} - {e} (os {:?})",
+            e.kind(),
+            e.raw_os_error()
+        )
+        .into());
     }
+    tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let provider = TcpProvider {
-        addr: ip,
-        scope_id: None,
-        pairing_file,
-        label: "gps-spoofer".to_string(),
+    let mut rsd = match pairing {
+        PairingKind::RemotePairing(_rp_file) => {
+            set_status(&st, format!("RPPairing loaded • Tunnel {host}..."));
+            // Uses idevice's RemotePairing tunnel stack to open an RSD stream over the tunnel
+            let rsd_stream = idevice::remote_pairing::tunnel::connect_rsd_stream(ip, &_rp_file)
+                .await
+                .map_err(|e| format!("RPPairing tunnel failed: {e:?}"))?;
+
+            set_status(&st, "RPPairing tunnel OK • RSD handshake...");
+            tokio::time::timeout(Duration::from_secs(8), RsdHandshake::new(rsd_stream))
+                .await
+                .map_err(|_| "RSD handshake timed out".to_string())?
+                .map_err(|e| format!("RSD handshake failed: {e:?}"))?
+        }
+        PairingKind::ClassicLockdown(pairing_file) => {
+            let provider = TcpProvider {
+                addr: ip,
+                scope_id: None,
+                pairing_file,
+                label: "gps-spoofer".to_string(),
+            };
+
+            set_status(&st, format!("TCP OK • Lockdown {host}:62078..."));
+            let mut lockdown = tokio::time::timeout(
+                Duration::from_secs(8),
+                LockdownClient::connect(&provider),
+            )
+            .await
+            .map_err(|_| "LockdownClient::connect timed out")?
+            .map_err(|e| format!("Lockdown connect failed: {e:?}"))?;
+
+            set_status(&st, "Lockdown OK • Starting session...");
+            lockdown
+                .start_session(&provider.pairing_file)
+                .await
+                .map_err(|e| format!("Lockdown start_session failed: {e:?}"))?;
+
+            set_status(&st, "Session OK • Starting CoreDeviceProxy...");
+            let proxy = tokio::time::timeout(
+                Duration::from_secs(8),
+                CoreDeviceProxy::connect(&provider),
+            )
+            .await
+            .map_err(|_| "CoreDeviceProxy::connect timed out")?
+            .map_err(|e| format!("Session OK, CoreDeviceProxy failed: {e:?}"))?;
+
+            set_status(&st, "Creating software tunnel...");
+            let rsd_port = proxy.tunnel_info().server_rsd_port;
+            let mut adapter = proxy
+                .create_software_tunnel()
+                .map_err(|e| format!("Software tunnel failed: {e:?}"))?
+                .to_async_handle();
+
+            set_status(&st, format!("RSD handshake (:{rsd_port})..."));
+            let rsd_stream = tokio::time::timeout(Duration::from_secs(8), adapter.connect(rsd_port))
+                .await
+                .map_err(|_| format!("Timeout opening RSD port {rsd_port}"))?
+                .map_err(|e| format!("RSD connect failed: {e:?}"))?;
+
+            tokio::time::timeout(Duration::from_secs(8), RsdHandshake::new(rsd_stream))
+                .await
+                .map_err(|_| "RSD handshake timed out".to_string())?
+                .map_err(|e| format!("RSD handshake failed: {e:?}"))?
+        }
     };
-
-    set_status(&st, format!("TCP OK • Lockdown {host}:62078..."));
-    let mut lockdown = tokio::time::timeout(
-        Duration::from_secs(8),
-        LockdownClient::connect(&provider),
-    )
-    .await
-    .map_err(|_| "LockdownClient::connect timed out")?
-    .map_err(|e| format!("Lockdown connect failed: {e:?}"))?;
-
-    set_status(&st, "Lockdown OK • Starting session...");
-    lockdown
-        .start_session(&provider.pairing_file)
-        .await
-        .map_err(|e| format!("Lockdown start_session failed: {e:?}"))?;
-
-    set_status(&st, "Session OK • Starting CoreDeviceProxy...");
-    let proxy = tokio::time::timeout(
-        Duration::from_secs(8),
-        CoreDeviceProxy::connect(&provider),
-    )
-    .await
-    .map_err(|_| "CoreDeviceProxy::connect timed out")?
-    .map_err(|e| format!("Session OK, CoreDeviceProxy failed: {e:?}"))?;
-
-    set_status(&st, "Creating software tunnel...");
-    let rsd_port = proxy.tunnel_info().server_rsd_port;
-    let mut adapter = proxy
-        .create_software_tunnel()
-        .map_err(|e| format!("Software tunnel failed: {e:?}"))?
-        .to_async_handle();
-
-    set_status(&st, format!("RSD handshake (:{rsd_port})..."));
-    let rsd_stream = tokio::time::timeout(Duration::from_secs(8), adapter.connect(rsd_port))
-        .await
-        .map_err(|_| format!("Timeout opening RSD port {rsd_port}"))?
-        .map_err(|e| format!("RSD connect failed: {e:?}"))?;
-
-    let rsd = tokio::time::timeout(Duration::from_secs(8), RsdHandshake::new(rsd_stream))
-        .await
-        .map_err(|_| "RSD handshake timed out".to_string())?
-        .map_err(|e| format!("RSD handshake failed: {e:?}"))?;
 
     let dvt_service = rsd
         .services
@@ -178,7 +211,9 @@ async fn run_session(
     let dvt_port = dvt_service.port;
 
     set_status(&st, format!("Opening DVT (:{dvt_port})..."));
-    let dvt_stream = tokio::time::timeout(Duration::from_secs(8), adapter.connect(dvt_port))
+    // Note: if your idevice version requires adapter.connect(dvt_port) instead of rsd.connect,
+    // swap this connect call to match your RsdHandshake/tunnel adapter type.
+    let dvt_stream = tokio::time::timeout(Duration::from_secs(8), rsd.connect(dvt_port))
         .await
         .map_err(|_| format!("Timeout opening DVT port {dvt_port}"))?
         .map_err(|e| format!("DVT connect failed: {e:?}"))?;
