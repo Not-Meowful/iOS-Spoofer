@@ -1,5 +1,5 @@
 use std::ffi::{CStr, CString};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::os::raw::c_char;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -83,11 +83,34 @@ async fn run_session(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     set_status(&st, "Reading pairing file...");
     let pairing_file = PairingFile::read_from_file(pairing_path)
-        .map_err(|e| format!("Pairing read failed: {e}"))?;
+        .map_err(|e| format!("Pairing read failed: {e:?}"))?;
 
     let ip: IpAddr = host
         .parse()
         .map_err(|e| format!("Invalid VPN IP '{host}': {e}"))?;
+
+    let socket_addr = SocketAddr::new(ip, 62078);
+    set_status(&st, format!("Probing TCP {socket_addr}..."));
+    let probe = tokio::task::spawn_blocking(move || {
+        TcpStream::connect_timeout(&socket_addr, Duration::from_secs(5))
+    })
+    .await
+    .map_err(|e| format!("Probe task failed: {e:?}"))?;
+
+    match probe {
+        Ok(stream) => {
+            drop(stream);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Err(e) => {
+            return Err(format!(
+                "TCP {socket_addr} failed: {:?} - {e} (os {:?})",
+                e.kind(),
+                e.raw_os_error()
+            )
+            .into());
+        }
+    }
 
     let provider = TcpProvider {
         addr: ip,
@@ -96,32 +119,32 @@ async fn run_session(
         label: "gps-spoofer".to_string(),
     };
 
-    set_status(&st, format!("Connecting {host}:62078..."));
+    set_status(&st, format!("TCP OK • Proxy {host}:62078..."));
     let proxy = tokio::time::timeout(
         Duration::from_secs(8),
         CoreDeviceProxy::connect(&provider),
     )
     .await
-    .map_err(|_| format!("Timeout on {host}:62078 (VPN/Local Network?)"))?
-    .map_err(|e| format!("CoreDeviceProxy failed: {e}"))?;
+    .map_err(|_| format!("Timeout on {host}:62078 after TCP OK"))?
+    .map_err(|e| format!("TCP OK, proxy failed: {e:?}"))?;
 
     set_status(&st, "Creating software tunnel...");
     let rsd_port = proxy.tunnel_info().server_rsd_port;
     let mut adapter = proxy
         .create_software_tunnel()
-        .map_err(|e| format!("Software tunnel failed: {e}"))?
+        .map_err(|e| format!("Software tunnel failed: {e:?}"))?
         .to_async_handle();
 
     set_status(&st, format!("RSD handshake (:{rsd_port})..."));
     let rsd_stream = tokio::time::timeout(Duration::from_secs(8), adapter.connect(rsd_port))
         .await
         .map_err(|_| format!("Timeout opening RSD port {rsd_port}"))?
-        .map_err(|e| format!("RSD connect failed: {e}"))?;
+        .map_err(|e| format!("RSD connect failed: {e:?}"))?;
 
     let mut rsd = tokio::time::timeout(Duration::from_secs(8), RsdHandshake::new(rsd_stream))
         .await
         .map_err(|_| "RSD handshake timed out".to_string())?
-        .map_err(|e| format!("RSD handshake failed: {e}"))?;
+        .map_err(|e| format!("RSD handshake failed: {e:?}"))?;
 
     let dvt_service = rsd
         .services
@@ -142,7 +165,7 @@ async fn run_session(
     let dvt_stream = tokio::time::timeout(Duration::from_secs(8), adapter.connect(dvt_port))
         .await
         .map_err(|_| format!("Timeout opening DVT port {dvt_port}"))?
-        .map_err(|e| format!("DVT connect failed: {e}"))?;
+        .map_err(|e| format!("DVT connect failed: {e:?}"))?;
 
     set_status(&st, "Starting LocationSimulation...");
     let mut remote_server = RemoteServerClient::new(dvt_stream);
@@ -152,7 +175,7 @@ async fn run_session(
     )
     .await
     .map_err(|_| "LocationSimulation init timed out".to_string())?
-    .map_err(|e| format!("LocationSimulation init failed: {e}"))?;
+    .map_err(|e| format!("LocationSimulation init failed: {e:?}"))?;
 
     let mut tick: u64 = 0;
     loop {
@@ -187,7 +210,7 @@ async fn run_session(
 
         sim.set(lat + j_lat, lon + j_lon)
             .await
-            .map_err(|e| format!("sim.set failed: {e}"))?;
+            .map_err(|e| format!("sim.set failed: {e:?}"))?;
 
         set_status(&st, format!("LIVE: {:.5}, {:.5} (#{tick})", lat, lon));
         tokio::time::sleep(Duration::from_millis(900)).await;
