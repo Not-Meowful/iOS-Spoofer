@@ -18,6 +18,24 @@ jobs:
       - name: Build Rust Core
         working-directory: rust
         run: cargo build --release --target aarch64-apple-ios
+      - name: Inspect idevice 0.1.68 API (only on failure)
+        if: failure()
+        run: |
+          IDEV=$(find "$HOME/.cargo/registry/src" -maxdepth 2 -type d -name "idevice-*" | head -n 1)
+          echo "Found: $IDEV"
+          for f in \
+            "$IDEV/src/lib.rs" \
+            "$IDEV/src/pairing_file.rs" \
+            "$IDEV/src/provider.rs" \
+            "$IDEV/src/services/core_device_proxy.rs" \
+            "$IDEV/src/services/rsd.rs" \
+            "$IDEV/src/services/dvt/remote_server.rs" \
+            "$IDEV/src/services/dvt/location_simulation.rs"; do
+            if [ -f "$f" ]; then
+              echo "=== $f ==="
+              grep -nE "^[[:space:]]*pub (async )?(fn|struct|enum|trait|type) " "$f" || true
+            fi
+          done
 
       - name: Generate Xcode Project & Build IPA
         run: |
