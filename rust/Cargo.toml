@@ -8,5 +8,5 @@ name = "gps_spoofer_core"
 crate-type = ["staticlib"]
 
 [dependencies]
-idevice = { version = "0.1", features = ["core_device_proxy", "rsd", "dvt", "location_simulation", "tunnel_tcp_stack"] }
+idevice = { version = "0.1", features = ["core_device_proxy", "rsd", "dvt", "location_simulation", "tunnel_tcp_stack", "tcp"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
