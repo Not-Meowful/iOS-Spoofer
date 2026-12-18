@@ -130,7 +130,7 @@ async fn run_session(
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let mut remote_server: RemoteServerClient<Box<dyn ReadWrite>> = match pairing {
+    let mut remote_server: RemoteServerClient<Box<dyn ReadWrite + 'static>> = match pairing {
         PairingKind::RemotePairing(_rp_file) => {
             set_status(&st, format!("RPPairing loaded • Tunnel {host}..."));
             return Err("RPPairing tunnel call not wired yet for idevice 0.1.68".into());
@@ -203,7 +203,7 @@ async fn run_session(
             set_status(&st, format!("Opening DVT (:{dvt_port})..."));
             tokio::time::timeout(
                 Duration::from_secs(8),
-                rsd.connect::<RemoteServerClient<Box<dyn ReadWrite>>>(&mut adapter),
+                rsd.connect::<RemoteServerClient<Box<dyn ReadWrite + 'static>>>(&mut adapter),
             )
             .await
             .map_err(|_| format!("Timeout opening DVT port {dvt_port}"))?
