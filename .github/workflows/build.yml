@@ -18,18 +18,58 @@ jobs:
       - name: Build Rust Core
         working-directory: rust
         run: cargo build --release --target aarch64-apple-ios
-      - name: Inspect idevice 0.1.68 API (only on failure)
-        if: failure()
+
+      - name: Inspect idevice 0.1.68 API
+        if: always()
         run: |
-          IDEV=$(find "$HOME/.cargo/registry/src" -maxdepth 2 -type d -name "idevice-*" | head -n 1)
-          echo "=== TcpProvider ==="
-          sed -n '/pub struct TcpProvider/,/^}/p' "$IDEV/src/provider.rs" || true
-          echo "=== TunnelInfo ==="
-          grep -rn -A 12 "pub struct TunnelInfo" "$IDEV/src" || true
-          echo "=== RsdService ==="
-          sed -n '/pub struct RsdService/,/^}/p' "$IDEV/src/services/rsd.rs" || true
-          echo "=== Adapter methods ==="
-          grep -rnE "pub (async )?fn " "$IDEV/src/tcp" 2>/dev/null || true
+          CARGO_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          IDEV=$(find "$CARGO_DIR/registry/src" -maxdepth 2 -type d -name "idevice-[0-9]*" 2>/dev/null | sort | tail -n 1 || true)
+          echo "=== idevice path: ${IDEV:-NOT FOUND} ==="
+          if [ -z "$IDEV" ]; then
+            ls -la "$CARGO_DIR/registry/src/"* 2>/dev/null | grep -i idevice || true
+            exit 0
+          fi
+
+          echo "=== Cargo.toml [features] ==="
+          sed -n '/^\[features\]/,/^\[/p' "$IDEV/Cargo.toml" || true
+
+          echo "=== src/ file layout ==="
+          find "$IDEV/src" -maxdepth 4 -type f | sort || true
+
+          echo "=== src/lib.rs (exports & traits) ==="
+          head -n 220 "$IDEV/src/lib.rs" || true
+
+          echo "=== RsdProvider & RsdService impls ==="
+          grep -rnE "trait RsdProvider|trait RsdService|impl.*(RsdProvider|RsdService)" "$IDEV/src" || true
+
+          echo "=== remote_pairing & tunnel public API ==="
+          find "$IDEV/src" \( -path "*remote_pairing*" -o -name "*tunnel*" \) -name "*.rs" | sort | while IFS= read -r f; do
+            echo "--- FILE: ${f#"$IDEV/"} ---"
+            grep -n -A 6 -E "^[[:space:]]*pub[[:space:]]+(async[[:space:]]+)?(fn|struct|enum|trait|type|const|mod|use)|^[[:space:]]*impl" "$f" || true
+          done
+
+          echo "=== remote_pairing entry file head ==="
+          if [ -f "$IDEV/src/remote_pairing/mod.rs" ]; then
+            head -n 160 "$IDEV/src/remote_pairing/mod.rs" || true
+          elif [ -f "$IDEV/src/remote_pairing.rs" ]; then
+            head -n 160 "$IDEV/src/remote_pairing.rs" || true
+          fi
+
+          echo "=== provider / rsd / location_simulation ==="
+          for f in "$IDEV/src/provider.rs" "$IDEV/src/services/rsd.rs" "$IDEV/src/services/dvt/location_simulation.rs"; do
+            if [ -f "$f" ]; then
+              echo "--- FILE: ${f#"$IDEV/"} ---"
+              grep -n -A 5 -E "^[[:space:]]*pub[[:space:]]+(async[[:space:]]+)?(fn|struct|enum|trait)|^[[:space:]]*impl" "$f" || true
+            fi
+          done
+
+          echo "=== examples (if packaged) ==="
+          if [ -d "$IDEV/examples" ]; then
+            find "$IDEV/examples" -type f | sort || true
+          fi
+
+          echo "=== remote_pairing references in examples/docs ==="
+          grep -rnE "RpPairingFile|RemotePairing|remote_pairing" "$IDEV/examples" "$IDEV/README.md" 2>/dev/null | head -n 60 || true
 
       - name: Generate Xcode Project & Build IPA
         run: |
@@ -42,7 +82,7 @@ jobs:
             archive \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY=""
+            CODE_SIGNING_IDENTITY=""
           mkdir -p Payload
           cp -r build/GPSSpoofer.xcarchive/Products/Applications/GPSSpoofer.app Payload/
           zip -r GPSSpoofer.ipa Payload
