@@ -78,23 +78,25 @@ async fn load_pairing(path: &str) -> Result<PairingKind, String> {
 fn ensure_worker() {
     WORKER_STARTED.get_or_init(|| {
         let st = state().clone();
-        runtime().spawn(async move {
-            loop {
-                let (active, pairing_path, host) = {
-                    let guard = st.lock().unwrap();
-                    (guard.active, guard.pairing_path.clone(), guard.host.clone())
-                };
+        std::thread::spawn(move || {
+            runtime().block_on(async move {
+                loop {
+                    let (active, pairing_path, host) = {
+                        let guard = st.lock().unwrap();
+                        (guard.active, guard.pairing_path.clone(), guard.host.clone())
+                    };
 
-                if !active || pairing_path.is_empty() {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    continue;
-                }
+                    if !active || pairing_path.is_empty() {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        continue;
+                    }
 
-                if let Err(e) = run_session(&pairing_path, &host, st.clone()).await {
-                    set_status(&st, format!("ERR: {e}"));
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    if let Err(e) = run_session(&pairing_path, &host, st.clone()).await {
+                        set_status(&st, format!("ERR: {e}"));
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
                 }
-            }
+            });
         });
         true
     });
