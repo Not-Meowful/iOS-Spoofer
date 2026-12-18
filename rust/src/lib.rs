@@ -13,7 +13,7 @@ use idevice::pairing_file::PairingFile;
 use idevice::provider::TcpProvider;
 use idevice::remote_pairing::RpPairingFile;
 use idevice::rsd::RsdHandshake;
-use idevice::ReadWrite;
+use idevice::{IdeviceService, ReadWrite};
 use tokio::runtime::Runtime;
 
 struct SpoofTarget {
